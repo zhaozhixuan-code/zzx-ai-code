@@ -59,6 +59,19 @@
             ><a-button size="small" @click="loadQualityReport">重试</a-button></template
           >
         </a-alert>
+        <a-alert
+          v-if="interruptedPrompt && !isGenerating && isOwner"
+          class="interrupted-alert"
+          type="warning"
+          show-icon
+          message="上次生成未完成（服务可能已重启或任务中断）"
+        >
+          <template #action>
+            <a-button size="small" type="primary" @click="retryInterruptedGeneration">
+              重试生成
+            </a-button>
+          </template>
+        </a-alert>
         <!-- 消息区域 -->
         <div class="messages-container" ref="messagesContainer">
           <div v-if="messages.length === 0" class="conversation-empty">
@@ -247,6 +260,12 @@ import {
   deleteApp as deleteAppApi,
 } from '@/api/appController'
 import { listAppChatHistory } from '@/api/chatHistoryController'
+import {
+  startCodeGen,
+  getCodeGenStatus,
+  cancelCodeGen,
+  type GenerationTaskStatusVO,
+} from '@/api/generationTaskController'
 import { CodeGenTypeEnum, formatCodeGenType } from '@/utils/codeGenTypes'
 import request from '@/request'
 
@@ -289,6 +308,9 @@ interface Message {
 const messages = ref<Message[]>([])
 const userInput = ref('')
 const isGenerating = ref(false)
+const currentTaskId = ref('')
+const interruptedPrompt = ref('')
+const hasPreview = ref(true)
 const messagesContainer = ref<HTMLElement>()
 let isChatPageActive = true
 let activeEventSource: EventSource | null = null
@@ -320,18 +342,31 @@ const loadQualityReport = async () => {
   }
 }
 
-/** 关闭当前 SSE 触发服务端取消，旧预览保留；最终状态以服务端报告为准。 */
-const cancelGeneration = () => {
+/** 显式通知服务端停止当前后台任务并关闭本地 SSE；刷新页面不会调用此方法。 */
+const cancelGeneration = async () => {
+  const taskIdToCancel = currentTaskId.value
   activeEventSource?.close()
   activeEventSource = null
   isGenerating.value = false
+  currentTaskId.value = ''
   messages.value.forEach((item) => {
     item.loading = false
   })
-  message.info('已请求停止生成，正在回收执行资源')
-  setTimeout(() => {
-    if (isChatPageActive) void loadQualityReport()
-  }, 1000)
+  try {
+    if (appId.value) {
+      await cancelCodeGen({
+        appId: appId.value,
+        taskId: taskIdToCancel || undefined,
+      })
+    }
+    message.info('已停止生成')
+  } catch {
+    message.warning('已断开连接，请稍后刷新确认任务状态')
+  }
+  if (isChatPageActive) {
+    await loadChatHistory()
+    await loadQualityReport()
+  }
 }
 
 // 对话历史相关
@@ -435,7 +470,7 @@ const loadMoreHistory = async () => {
   await loadChatHistory(true)
 }
 
-// 获取应用信息
+// 获取应用信息并恢复进行中或已完成状态
 const fetchAppInfo = async () => {
   const id = route.params.id as string
   if (!isChatPageActive) return
@@ -452,17 +487,77 @@ const fetchAppInfo = async () => {
     if (!isChatPageActive || String(route.params.id) !== id) return
     if (res.data.code === 0 && res.data.data) {
       appInfo.value = res.data.data
+      interruptedPrompt.value = ''
       await loadQualityReport()
 
       // 先加载对话历史
       await loadChatHistory()
       if (!isChatPageActive || String(route.params.id) !== id) return
-      // 有聊天记录时读取稳定预览路径；新任务只有成功终态才切换版本。
-      if (messages.value.length >= 2 && !isGenerating.value) {
-        updatePreview()
+
+      let genStatus: GenerationTaskStatusVO | undefined
+      if (isOwner.value) {
+        try {
+          const statusRes = await getCodeGenStatus(id)
+          if (statusRes.data.code === 0) {
+            genStatus = statusRes.data.data
+          }
+        } catch {
+          // 状态接口暂不可用时退化为原有历史恢复逻辑
+        }
       }
-      // 检查是否需要自动发送初始提示词
-      // 只有在是自己的应用且没有对话历史时才自动发送
+      if (!isChatPageActive || String(route.params.id) !== id) return
+
+      hasPreview.value = genStatus?.hasPreview !== undefined ? genStatus.hasPreview : true
+
+      // 1. 后台仍有任务在运行时：恢复对话流与质量进度订阅
+      if (genStatus?.status === 'RUNNING' && genStatus.taskId && isOwner.value) {
+        const hadCompletedHistory = messages.value.length >= 2
+        if (genStatus.userMessage) {
+          const lastMsg = messages.value[messages.value.length - 1]
+          if (!lastMsg || lastMsg.type !== 'user' || lastMsg.content !== genStatus.userMessage) {
+            messages.value.push({
+              type: 'user',
+              content: genStatus.userMessage,
+            })
+          }
+        }
+        const aiMessageIndex = messages.value.length
+        messages.value.push({
+          type: 'ai',
+          content: '',
+          loading: true,
+        })
+        isGenerating.value = true
+        currentTaskId.value = genStatus.taskId
+        if (hadCompletedHistory && hasPreview.value) {
+          updatePreview()
+        } else {
+          previewUrl.value = ''
+        }
+        await nextTick()
+        if (!isChatPageActive || String(route.params.id) !== id) return
+        scrollToBottom()
+        connectEventStream(genStatus.taskId, aiMessageIndex, 0)
+        return
+      }
+
+      // 2. 无运行中任务但已有对话记录：若产物就绪则加载稳定预览
+      if (messages.value.length >= 2 && !isGenerating.value) {
+        if (hasPreview.value) {
+          updatePreview()
+        } else {
+          previewUrl.value = ''
+        }
+      }
+
+      // 3. 检测孤立用户消息（例如服务端重启导致的任务中断），提供手动重试入口
+      const lastMsg = messages.value[messages.value.length - 1]
+      if (isOwner.value && lastMsg && lastMsg.type === 'user') {
+        interruptedPrompt.value = lastMsg.content
+        return
+      }
+
+      // 4. 首次进入且无历史记录时自动发送初始提示词
       if (
         appInfo.value.initPrompt &&
         isOwner.value &&
@@ -559,84 +654,118 @@ const sendMessage = async () => {
   await generateCode(message, aiMessageIndex)
 }
 
-/** 通过 SSE 接收生成结果，仅收到 done 后更新预览。
- * @param userMessage 当前用户的生成需求。
- * @param aiMessageIndex 本轮 AI 消息在列表中的位置。
- * @returns 连接建立结果；生成错误由消息状态展示。
- */
+/** 发起后台生成任务并建立可重放/续传的 SSE 订阅。 */
 const generateCode = async (userMessage: string, aiMessageIndex: number) => {
-  let eventSource: EventSource | null = null
-  // 本轮连接的终态：成功、业务错误或断流后都屏蔽迟到回调，避免失败消息被覆盖。
-  let streamCompleted = false
-  let taskId: string | undefined
+  interruptedPrompt.value = ''
   qualityTask.value = undefined
   qualityReportError.value = ''
 
-  /** 终止失败请求，阻止 EventSource 重连重发生成，并禁止迟到的 done 覆盖失败。
-   * @param error 协议解析、业务载荷或连接异常。
-   */
+  try {
+    const res = await startCodeGen({
+      appId: appId.value,
+      message: userMessage,
+    })
+    if (!isChatPageActive) return
+    if (res.data.code !== 0 || !res.data.data?.taskId) {
+      throw new Error(res.data.message || '启动生成失败')
+    }
+    const taskId = res.data.data.taskId
+    currentTaskId.value = taskId
+    connectEventStream(taskId, aiMessageIndex, 0)
+  } catch (error) {
+    console.error('启动生成任务失败：', error)
+    currentTaskId.value = ''
+    isGenerating.value = false
+    handleError(error, aiMessageIndex)
+  }
+}
+
+/**
+ * 订阅或续传后台任务 SSE 事件流，不重复发起生成。
+ * @param taskId 服务端任务 ID
+ * @param aiMessageIndex 当前 AI 气泡索引
+ * @param initialFromSeq 起始事件序号（0 表示从头重放，>0 表示断点续传）
+ */
+const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromSeq: number) => {
+  let eventSource: EventSource | null = null
+  let streamCompleted = false
+  let qualityTaskId: string | undefined
+  let lastSeq = initialFromSeq
+  let reconnectAttempts = 0
+  let fullContent = initialFromSeq > 0 ? messages.value[aiMessageIndex]?.content || '' : ''
+
   const failStream = (error: unknown) => {
     streamCompleted = true
     isGenerating.value = false
+    currentTaskId.value = ''
     eventSource?.close()
     if (activeEventSource === eventSource) activeEventSource = null
     handleError(error, aiMessageIndex)
   }
 
-  try {
-    // 获取 axios 配置的 baseURL
+  const completeStream = () => {
+    streamCompleted = true
+    isGenerating.value = false
+    currentTaskId.value = ''
+    hasPreview.value = true
+    eventSource?.close()
+    if (activeEventSource === eventSource) activeEventSource = null
+
+    setTimeout(async () => {
+      if (!isChatPageActive) return
+      await fetchAppInfo()
+      updatePreview(true)
+    }, 500)
+  }
+
+  const openStream = (fromSeq: number) => {
+    if (!isChatPageActive || streamCompleted) return
     const baseURL = request.defaults.baseURL || API_BASE_URL
-
-    // 构建URL参数
     const params = new URLSearchParams({
-      appId: appId.value || '',
-      message: userMessage,
+      appId: String(appId.value || ''),
+      taskId,
+      fromSeq: String(fromSeq),
     })
+    const url = `${baseURL}/app/chat/gen/stream?${params}`
 
-    const url = `${baseURL}/app/chat/gen/code?${params}`
-
-    // 创建 EventSource 连接
-    eventSource = new EventSource(url, {
-      withCredentials: true,
-    })
+    eventSource?.close()
+    eventSource = new EventSource(url, { withCredentials: true })
     activeEventSource = eventSource
 
-    // 独立质量事件只更新报告；同一连接不接受其他任务的迟到快照。
     eventSource.addEventListener('quality', (event: MessageEvent) => {
       if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
+      const seq = Number(event.lastEventId)
+      if (!Number.isNaN(seq) && seq > lastSeq) lastSeq = seq
       try {
         const task = JSON.parse(event.data) as QualityTask
         if (
           !task.taskId ||
           String(task.appId) !== String(appId.value) ||
-          (taskId && task.taskId !== taskId)
-        )
+          (qualityTaskId && task.taskId !== qualityTaskId)
+        ) {
           return
-        taskId = task.taskId
+        }
+        qualityTaskId = task.taskId
         qualityTask.value = task
         if (
           task.status === 'FAILED' ||
           task.status === 'CANCELLED' ||
           task.status === 'INTERRUPTED'
-        )
+        ) {
           failStream(new Error(task.message))
+        }
       } catch (error) {
         failStream(error)
       }
     })
 
-    let fullContent = ''
-
-    // 处理接收到的消息
     eventSource.onmessage = function (event) {
       if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
-
+      const seq = Number(event.lastEventId)
+      if (!Number.isNaN(seq) && seq > lastSeq) lastSeq = seq
       try {
-        // 解析JSON包装的数据
         const parsed = JSON.parse(event.data)
         const content = parsed.d
-
-        // 拼接内容
         if (content !== undefined && content !== null) {
           fullContent += content
           messages.value[aiMessageIndex].content = fullContent
@@ -649,7 +778,6 @@ const generateCode = async (userMessage: string, aiMessageIndex: number) => {
       }
     }
 
-    // done 是后端解析保存或 Vue 构建成功后的完成信号，只有此事件允许刷新预览。
     eventSource.addEventListener('done', function () {
       if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
       if (
@@ -659,35 +787,24 @@ const generateCode = async (userMessage: string, aiMessageIndex: number) => {
         failStream(new Error('质量任务未确认成功'))
         return
       }
-
-      streamCompleted = true
-      isGenerating.value = false
-      eventSource?.close()
-      if (activeEventSource === eventSource) activeEventSource = null
-
-      // 收到成功终态后稍延迟再取应用信息和预览地址；延迟本身不用于判断生成成功。
-      setTimeout(async () => {
-        await fetchAppInfo()
-        updatePreview()
-      }, 1000)
+      completeStream()
     })
 
-    // 处理business-error事件（后端限流等错误）
     eventSource.addEventListener('business-error', function (event: MessageEvent) {
       if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
-
       try {
         const errorData = JSON.parse(event.data)
         console.error('SSE业务错误事件:', errorData)
-
-        // 显示具体的错误信息
         const errorMessage = errorData.message || '生成过程中出现错误'
-        messages.value[aiMessageIndex].content = `❌ ${errorMessage}`
+        messages.value[aiMessageIndex].content = fullContent
+          ? `${fullContent}\n\n❌ ${errorMessage}`
+          : `❌ ${errorMessage}`
         messages.value[aiMessageIndex].loading = false
         message.error(errorMessage)
 
         streamCompleted = true
         isGenerating.value = false
+        currentTaskId.value = ''
         eventSource?.close()
         if (activeEventSource === eventSource) activeEventSource = null
       } catch (parseError) {
@@ -696,21 +813,55 @@ const generateCode = async (userMessage: string, aiMessageIndex: number) => {
       }
     })
 
-    // CONNECTING 也可能是异常断流后的自动重连，不能当作成功；主动关闭以免重发生成请求。
-    eventSource.onerror = function () {
+    eventSource.onerror = async function () {
       if (
         !isChatPageActive ||
         streamCompleted ||
         !isGenerating.value ||
         activeEventSource !== eventSource
-      )
+      ) {
         return
-      failStream(new Error('SSE连接中断，生成未完成'))
+      }
+      eventSource?.close()
+      try {
+        const statusRes = await getCodeGenStatus(appId.value)
+        if (!isChatPageActive || streamCompleted) return
+        const statusData = statusRes.data.data
+        if (statusData?.status === 'SUCCEEDED') {
+          completeStream()
+          return
+        }
+        if (statusData?.status === 'RUNNING' && statusData.taskId === taskId && reconnectAttempts < 3) {
+          reconnectAttempts += 1
+          setTimeout(() => openStream(lastSeq), 500)
+          return
+        }
+        failStream(new Error(statusData?.errorMessage || 'SSE连接中断，生成未完成'))
+      } catch {
+        failStream(new Error('SSE连接中断，生成未完成'))
+      }
     }
-  } catch (error) {
-    console.error('创建 EventSource 失败：', error)
-    failStream(error)
   }
+
+  openStream(initialFromSeq)
+}
+
+/** 重试中断的孤立用户消息，不重复渲染相同用户气泡 */
+const retryInterruptedGeneration = async () => {
+  const prompt = interruptedPrompt.value.trim()
+  if (!prompt || isGenerating.value) return
+  interruptedPrompt.value = ''
+  const aiMessageIndex = messages.value.length
+  messages.value.push({
+    type: 'ai',
+    content: '',
+    loading: true,
+  })
+  await nextTick()
+  if (!isChatPageActive) return
+  scrollToBottom()
+  isGenerating.value = true
+  await generateCode(prompt, aiMessageIndex)
 }
 
 // 错误处理函数
@@ -725,14 +876,17 @@ const handleError = (error: unknown, aiMessageIndex: number) => {
 }
 
 // 更新预览
-const updatePreview = () => {
+const updatePreview = (forceReload = false) => {
   if (appId.value) {
     const codeGenType = appInfo.value?.codeGenType || CodeGenTypeEnum.HTML
     const newPreviewUrl = getStaticPreviewUrl(codeGenType, appId.value)
-    previewUrl.value =
-      qualityTask.value?.status === 'SUCCEEDED'
-        ? `${newPreviewUrl}?v=${qualityTask.value.taskId}`
-        : newPreviewUrl
+    if (qualityTask.value?.status === 'SUCCEEDED') {
+      previewUrl.value = `${newPreviewUrl}?v=${qualityTask.value.taskId}`
+    } else if (forceReload) {
+      previewUrl.value = `${newPreviewUrl}?t=${Date.now()}`
+    } else {
+      previewUrl.value = newPreviewUrl
+    }
     previewReady.value = true
   }
 }
@@ -1214,6 +1368,11 @@ onUnmounted(() => {
   height: 100%;
   border: 0;
   background: var(--color-surface);
+}
+
+.interrupted-alert {
+  margin: 10px 12px 0;
+  border-radius: 6px;
 }
 
 .selected-element-alert {

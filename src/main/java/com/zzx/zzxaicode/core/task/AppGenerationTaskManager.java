@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zzx.zzxaicode.exception.BusinessException;
 import com.zzx.zzxaicode.exception.ErrorCode;
 import com.zzx.zzxaicode.model.enums.ChatHistoryMessageTypeEnum;
+import com.zzx.zzxaicode.model.enums.CodeGenTypeEnum;
 import com.zzx.zzxaicode.model.vo.GenerationTaskStatusVO;
 import com.zzx.zzxaicode.quality.QualityWorkflowService;
 import com.zzx.zzxaicode.quality.model.QualityTaskSnapshot;
+import com.zzx.zzxaicode.quality.model.QualityTaskStatus;
 import com.zzx.zzxaicode.service.ChatHistoryService;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
@@ -339,6 +341,20 @@ public class AppGenerationTaskManager {
                 if (!STATUS_RUNNING.equals(status)) {
                     return false;
                 }
+                if (latestQualityTask != null && latestQualityTask.status() != QualityTaskStatus.SUCCEEDED) {
+                    String snapshotMsg = latestQualityTask.message();
+                    boolean hasMsg = snapshotMsg != null && !snapshotMsg.isBlank();
+                    if (latestQualityTask.status() == QualityTaskStatus.CANCELLED) {
+                        return finishWithError(STATUS_CANCELLED, ErrorCode.OPERATION_ERROR.getCode(),
+                                hasMsg ? snapshotMsg : "已停止生成");
+                    }
+                    String reason = hasMsg && latestQualityTask.status() != QualityTaskStatus.RUNNING
+                            ? snapshotMsg : "质量任务未确认成功";
+                    return finishWithError(STATUS_FAILED, ErrorCode.OPERATION_ERROR.getCode(), reason);
+                }
+                if (CodeGenTypeEnum.VUE_PROJECT.getValue().equals(codeGenType) && latestQualityTask == null) {
+                    return finishWithError(STATUS_FAILED, ErrorCode.OPERATION_ERROR.getCode(), "质量任务未确认成功");
+                }
                 status = STATUS_SUCCEEDED;
                 finishedAt = Instant.now();
                 sink.tryEmitNext(new GenerationEvent(++nextSeq, "done", ""));
@@ -349,17 +365,21 @@ public class AppGenerationTaskManager {
 
         boolean fail(int code, String reason) {
             synchronized (emitGate) {
-                if (!STATUS_RUNNING.equals(status)) {
-                    return false;
-                }
-                status = STATUS_FAILED;
-                errorMessage = reason;
-                finishedAt = Instant.now();
-                String payload = JSONUtil.toJsonStr(Map.of("code", code, "message", reason));
-                sink.tryEmitNext(new GenerationEvent(++nextSeq, "business-error", payload));
-                sink.tryEmitComplete();
-                return true;
+                return finishWithError(STATUS_FAILED, code, reason);
             }
+        }
+
+        private boolean finishWithError(String terminalStatus, int code, String reason) {
+            if (!STATUS_RUNNING.equals(status)) {
+                return false;
+            }
+            status = terminalStatus;
+            errorMessage = reason;
+            finishedAt = Instant.now();
+            String payload = JSONUtil.toJsonStr(Map.of("code", code, "message", reason));
+            sink.tryEmitNext(new GenerationEvent(++nextSeq, "business-error", payload));
+            sink.tryEmitComplete();
+            return true;
         }
 
         /**

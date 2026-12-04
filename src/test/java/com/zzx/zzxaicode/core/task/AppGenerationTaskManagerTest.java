@@ -140,13 +140,18 @@ class AppGenerationTaskManagerTest {
         var mapper = new ObjectMapper().registerModule(new JavaTimeModule());
         manager = new AppGenerationTaskManager(history, mapper, Duration.ofMillis(120));
 
-        String qualityJson = "{\"taskId\":\"q-1\",\"appId\":103,\"status\":\"RUNNING\",\"stage\":\"GENERATING\",\"repairAttempts\":0,\"maxRepairAttempts\":2,\"message\":\"正在生成\",\"reports\":[],\"repairs\":[]}";
+        String qualityRunningJson = "{\"taskId\":\"q-1\",\"appId\":103,\"status\":\"RUNNING\",\"stage\":\"GENERATING\",\"repairAttempts\":0,\"maxRepairAttempts\":2,\"message\":\"正在生成\",\"reports\":[],\"repairs\":[]}";
+        String qualitySucceededJson = "{\"taskId\":\"q-1\",\"appId\":103,\"status\":\"SUCCEEDED\",\"stage\":\"SUCCEEDED\",\"repairAttempts\":0,\"maxRepairAttempts\":2,\"message\":\"质量检查通过\",\"reports\":[],\"repairs\":[]}";
         var status = manager.startTask(
                 103L,
                 3L,
                 "vue_project",
                 "vue app",
-                () -> Flux.just(QualityWorkflowService.EVENT_PREFIX + qualityJson, "hello"),
+                () -> Flux.just(
+                        QualityWorkflowService.EVENT_PREFIX + qualityRunningJson,
+                        "hello",
+                        QualityWorkflowService.EVENT_PREFIX + qualitySucceededJson
+                ),
                 null
         );
 
@@ -156,9 +161,68 @@ class AppGenerationTaskManagerTest {
         assertEquals("quality", events.getFirst().event());
         assertEquals("done", events.getLast().event());
         assertNotNull(manager.getLatestTask(103L));
+        assertEquals("SUCCEEDED", manager.getLatestTask(103L).getStatus());
         assertNotNull(manager.getLatestTask(103L).getQualityTask());
 
         Thread.sleep(250);
         assertNull(manager.getLatestTask(103L));
+    }
+
+    @Test
+    void qualityFailureBeforeNormalCompletionMarksTaskFailedAndSkipsDone() {
+        var history = mock(ChatHistoryService.class);
+        var mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        manager = new AppGenerationTaskManager(history, mapper);
+
+        String qualityFailedJson = "{\"taskId\":\"q-2\",\"appId\":104,\"status\":\"FAILED\",\"stage\":\"FAILED\",\"repairAttempts\":2,\"maxRepairAttempts\":2,\"message\":\"构建检查未通过\",\"reports\":[],\"repairs\":[]}";
+        var status = manager.startTask(
+                104L,
+                4L,
+                "vue_project",
+                "vue app",
+                () -> Flux.just(QualityWorkflowService.EVENT_PREFIX + qualityFailedJson),
+                null
+        );
+
+        List<ServerSentEvent<String>> events = manager.subscribe(104L, status.getTaskId(), 0)
+                .collectList().block(Duration.ofSeconds(3));
+        assertNotNull(events);
+        assertEquals("quality", events.getFirst().event());
+        assertEquals("business-error", events.getLast().event());
+        assertTrue(events.stream().noneMatch(e -> "done".equals(e.event())));
+
+        var latest = manager.getLatestTask(104L);
+        assertNotNull(latest);
+        assertEquals("FAILED", latest.getStatus());
+        assertEquals("构建检查未通过", latest.getErrorMessage());
+    }
+
+    @Test
+    void qualityCancelledBeforeNormalCompletionMarksTaskCancelledAndSkipsDone() {
+        var history = mock(ChatHistoryService.class);
+        var mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        manager = new AppGenerationTaskManager(history, mapper);
+
+        String qualityCancelledJson = "{\"taskId\":\"q-3\",\"appId\":105,\"status\":\"CANCELLED\",\"stage\":\"CANCELLED\",\"repairAttempts\":0,\"maxRepairAttempts\":2,\"message\":\"任务已取消\",\"reports\":[],\"repairs\":[]}";
+        var status = manager.startTask(
+                105L,
+                5L,
+                "vue_project",
+                "vue app",
+                () -> Flux.just(QualityWorkflowService.EVENT_PREFIX + qualityCancelledJson),
+                null
+        );
+
+        List<ServerSentEvent<String>> events = manager.subscribe(105L, status.getTaskId(), 0)
+                .collectList().block(Duration.ofSeconds(3));
+        assertNotNull(events);
+        assertEquals("quality", events.getFirst().event());
+        assertEquals("business-error", events.getLast().event());
+        assertTrue(events.stream().noneMatch(e -> "done".equals(e.event())));
+
+        var latest = manager.getLatestTask(105L);
+        assertNotNull(latest);
+        assertEquals("CANCELLED", latest.getStatus());
+        assertEquals("任务已取消", latest.getErrorMessage());
     }
 }

@@ -314,8 +314,24 @@ const hasPreview = ref(true)
 const messagesContainer = ref<HTMLElement>()
 let isChatPageActive = true
 let activeEventSource: EventSource | null = null
+let activeStreamSession = 0
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 const qualityTask = ref<QualityTask>()
 const qualityReportError = ref('')
+
+const clearReconnectTimer = () => {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+}
+
+const invalidateActiveStream = () => {
+  activeStreamSession += 1
+  clearReconnectTimer()
+  activeEventSource?.close()
+  activeEventSource = null
+}
 
 /** 读取最近报告；旧请求返回后不能覆盖正在执行的新任务。 */
 const loadQualityReport = async () => {
@@ -345,8 +361,7 @@ const loadQualityReport = async () => {
 /** 显式通知服务端停止当前后台任务并关闭本地 SSE；刷新页面不会调用此方法。 */
 const cancelGeneration = async () => {
   const taskIdToCancel = currentTaskId.value
-  activeEventSource?.close()
-  activeEventSource = null
+  invalidateActiveStream()
   isGenerating.value = false
   currentTaskId.value = ''
   messages.value.forEach((item) => {
@@ -659,13 +674,20 @@ const generateCode = async (userMessage: string, aiMessageIndex: number) => {
   interruptedPrompt.value = ''
   qualityTask.value = undefined
   qualityReportError.value = ''
+  const sessionAtStart = ++activeStreamSession
+  clearReconnectTimer()
 
   try {
     const res = await startCodeGen({
       appId: appId.value,
       message: userMessage,
     })
-    if (!isChatPageActive) return
+    if (!isChatPageActive || !isGenerating.value || sessionAtStart !== activeStreamSession) {
+      if (res.data.code === 0 && res.data.data?.taskId && appId.value) {
+        void cancelCodeGen({ appId: appId.value, taskId: res.data.data.taskId }).catch(() => {})
+      }
+      return
+    }
     if (res.data.code !== 0 || !res.data.data?.taskId) {
       throw new Error(res.data.message || '启动生成失败')
     }
@@ -673,6 +695,7 @@ const generateCode = async (userMessage: string, aiMessageIndex: number) => {
     currentTaskId.value = taskId
     connectEventStream(taskId, aiMessageIndex, 0)
   } catch (error) {
+    if (!isChatPageActive || !isGenerating.value || sessionAtStart !== activeStreamSession) return
     console.error('启动生成任务失败：', error)
     currentTaskId.value = ''
     isGenerating.value = false
@@ -687,6 +710,8 @@ const generateCode = async (userMessage: string, aiMessageIndex: number) => {
  * @param initialFromSeq 起始事件序号（0 表示从头重放，>0 表示断点续传）
  */
 const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromSeq: number) => {
+  const sessionId = ++activeStreamSession
+  clearReconnectTimer()
   let eventSource: EventSource | null = null
   let streamCompleted = false
   let qualityTaskId: string | undefined
@@ -694,22 +719,37 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
   let reconnectAttempts = 0
   let fullContent = initialFromSeq > 0 ? messages.value[aiMessageIndex]?.content || '' : ''
 
+  const isSessionActive = () =>
+    isChatPageActive &&
+    !streamCompleted &&
+    sessionId === activeStreamSession &&
+    isGenerating.value &&
+    currentTaskId.value === taskId
+
   const failStream = (error: unknown) => {
+    if (streamCompleted) return
     streamCompleted = true
-    isGenerating.value = false
-    currentTaskId.value = ''
-    eventSource?.close()
-    if (activeEventSource === eventSource) activeEventSource = null
+    if (sessionId === activeStreamSession) {
+      invalidateActiveStream()
+      isGenerating.value = false
+      currentTaskId.value = ''
+    } else {
+      eventSource?.close()
+    }
     handleError(error, aiMessageIndex)
   }
 
   const completeStream = () => {
+    if (streamCompleted) return
     streamCompleted = true
-    isGenerating.value = false
-    currentTaskId.value = ''
+    if (sessionId === activeStreamSession) {
+      invalidateActiveStream()
+      isGenerating.value = false
+      currentTaskId.value = ''
+    } else {
+      eventSource?.close()
+    }
     hasPreview.value = true
-    eventSource?.close()
-    if (activeEventSource === eventSource) activeEventSource = null
 
     setTimeout(async () => {
       if (!isChatPageActive) return
@@ -719,7 +759,7 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
   }
 
   const openStream = (fromSeq: number) => {
-    if (!isChatPageActive || streamCompleted) return
+    if (!isSessionActive()) return
     const baseURL = request.defaults.baseURL || API_BASE_URL
     const params = new URLSearchParams({
       appId: String(appId.value || ''),
@@ -733,7 +773,7 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
     activeEventSource = eventSource
 
     eventSource.addEventListener('quality', (event: MessageEvent) => {
-      if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
+      if (!isSessionActive() || activeEventSource !== eventSource) return
       const seq = Number(event.lastEventId)
       if (!Number.isNaN(seq) && seq > lastSeq) lastSeq = seq
       try {
@@ -760,7 +800,7 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
     })
 
     eventSource.onmessage = function (event) {
-      if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
+      if (!isSessionActive() || activeEventSource !== eventSource) return
       const seq = Number(event.lastEventId)
       if (!Number.isNaN(seq) && seq > lastSeq) lastSeq = seq
       try {
@@ -779,7 +819,7 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
     }
 
     eventSource.addEventListener('done', function () {
-      if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
+      if (!isSessionActive() || activeEventSource !== eventSource) return
       if (
         appInfo.value?.codeGenType === CodeGenTypeEnum.VUE_PROJECT &&
         qualityTask.value?.status !== 'SUCCEEDED'
@@ -791,7 +831,7 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
     })
 
     eventSource.addEventListener('business-error', function (event: MessageEvent) {
-      if (!isChatPageActive || streamCompleted || activeEventSource !== eventSource) return
+      if (!isSessionActive() || activeEventSource !== eventSource) return
       try {
         const errorData = JSON.parse(event.data)
         console.error('SSE业务错误事件:', errorData)
@@ -803,10 +843,9 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
         message.error(errorMessage)
 
         streamCompleted = true
+        invalidateActiveStream()
         isGenerating.value = false
         currentTaskId.value = ''
-        eventSource?.close()
-        if (activeEventSource === eventSource) activeEventSource = null
       } catch (parseError) {
         console.error('解析错误事件失败:', parseError, '原始数据:', event.data)
         failStream(new Error('服务器返回错误'))
@@ -814,30 +853,36 @@ const connectEventStream = (taskId: string, aiMessageIndex: number, initialFromS
     })
 
     eventSource.onerror = async function () {
-      if (
-        !isChatPageActive ||
-        streamCompleted ||
-        !isGenerating.value ||
-        activeEventSource !== eventSource
-      ) {
+      if (!isSessionActive() || activeEventSource !== eventSource) {
         return
       }
       eventSource?.close()
+      if (activeEventSource === eventSource) activeEventSource = null
       try {
         const statusRes = await getCodeGenStatus(appId.value)
-        if (!isChatPageActive || streamCompleted) return
+        if (!isSessionActive()) return
         const statusData = statusRes.data.data
         if (statusData?.status === 'SUCCEEDED') {
           completeStream()
           return
         }
-        if (statusData?.status === 'RUNNING' && statusData.taskId === taskId && reconnectAttempts < 3) {
+        if (
+          statusData?.status === 'RUNNING' &&
+          statusData.taskId === taskId &&
+          reconnectAttempts < 3
+        ) {
           reconnectAttempts += 1
-          setTimeout(() => openStream(lastSeq), 500)
+          clearReconnectTimer()
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null
+            if (!isSessionActive()) return
+            openStream(lastSeq)
+          }, 500)
           return
         }
         failStream(new Error(statusData?.errorMessage || 'SSE连接中断，生成未完成'))
       } catch {
+        if (!isSessionActive()) return
         failStream(new Error('SSE连接中断，生成未完成'))
       }
     }
@@ -1061,8 +1106,7 @@ onMounted(() => {
 // 清理资源
 onUnmounted(() => {
   isChatPageActive = false
-  activeEventSource?.close()
-  activeEventSource = null
+  invalidateActiveStream()
   window.removeEventListener('message', handleWindowMessage)
 })
 </script>

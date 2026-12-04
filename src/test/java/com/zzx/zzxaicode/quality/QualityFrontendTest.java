@@ -72,10 +72,18 @@ class QualityFrontendTest {
         try(exchange) {
             var headers=exchange.getResponseHeaders();headers.set("Access-Control-Allow-Origin",origin);headers.set("Access-Control-Allow-Credentials","true");headers.set("Access-Control-Allow-Headers","Content-Type");
             String path=exchange.getRequestURI().getPath();String body;
-            if(path.endsWith("/chat/gen/code")) {
+            if(path.endsWith("/chat/gen/start")) {
                 int n=requests.incrementAndGet();var done=task(n==1?"FAILED":"SUCCEEDED");latest.set(done);
+                headers.set("Content-Type","application/json; charset=UTF-8");
+                body=json.writeValueAsString(Map.of("code",0,"data",Map.of("taskId","task-"+n,"appId","1","status","RUNNING")));
+            } else if(path.endsWith("/chat/gen/stream") || path.endsWith("/chat/gen/code")) {
+                var done=latest.get();
                 headers.set("Content-Type","text/event-stream; charset=UTF-8");
-                body="data: {\"d\":\"正在处理需求\"}\n\nevent: quality\ndata: "+json.writeValueAsString(done)+"\n\n"+(n==1?"":"event: done\ndata: {}\n\n");
+                body="id: 1\ndata: {\"d\":\"正在处理需求\"}\n\nid: 2\nevent: quality\ndata: "+json.writeValueAsString(done)+"\n\n"+("FAILED".equals(done.get("status"))?"":"id: 3\nevent: done\ndata: {}\n\n");
+            } else if(path.endsWith("/chat/gen/status")) {
+                var done=latest.get();
+                headers.set("Content-Type","application/json; charset=UTF-8");
+                body=json.writeValueAsString(Map.of("code",0,"data",Map.of("appId","1","status",done.get("status"),"hasPreview",true,"qualityTask",done)));
             } else if(path.contains("/static/")) { headers.set("Content-Type","text/html; charset=UTF-8");body="<h1>上次成功页面</h1>"; }
             else {
                 Object data=path.endsWith("/user/get/login")?Map.of("id","1","userName","测试用户","userRole","user"):

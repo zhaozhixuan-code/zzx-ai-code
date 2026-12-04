@@ -6,4 +6,4 @@
 
 Runner 沿用 `~/.pi/agent/settings.json` 及 `models.json` 选择和配置模型。已设置 `PI_CODING_AGENT_DIR` 的 Runner 使用该目录。飞书沿用 `~/.config/ai-commit-review/feishu.json` 里的 `webhook_url` 和 `signing_secret`。
 
-Runner 注册、配置示例及仓库变量见[部署手册](../docs/ai-commit-review/03-提交审查部署手册.md)。飞书报文和签名见[自定义机器人使用指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot)。
+Runner 注册、配置示例及仓库变量见[Pi Agent 提交审查与部署手册](<../docs/ai-commit-review/Pi Agent 提交审查与部署手册.md>)。飞书报文和签名见[自定义机器人使用指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot)。

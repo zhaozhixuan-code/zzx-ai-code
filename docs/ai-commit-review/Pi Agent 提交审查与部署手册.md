@@ -1,4 +1,11 @@
-# AI 提交审查部署手册
+# Pi Agent 提交审查与部署手册
+
+## Pi Agent 如何审查提交
+
+1. 推送到 `master` 后，GitHub Actions 在审查开关开启时运行。脚本用 `git rev-list` 找到本次推送的提交，再用 `git show` 逐个读取改动，范围包含 `review/`、`.github/` 和文档。
+2. Pi 只接收 Git diff，文件读取和 Shell 等工具处于关闭状态。提示词要求模型只报告本次提交新增、能从 diff 确认的问题，并给出文件位置和修复建议。
+3. Pi 向模型网关发送严格的 JSON Schema，要求返回 `problem`（问题）、`suggestion`（修复建议）和 `urgency`（紧急程度）。紧急程度为 `P0`、`P1`、`P2` 或「无」。
+4. 脚本把结果整理为「分支、提交人、出现的问题、建议如何修复、紧急程度」，记录在 Actions 日志中，并在启用通知时发到飞书。遇到 diff 超限、模型请求失败或报告无法解析等情况，「出现的问题」会写明具体原因。
 
 ## 第一步：准备服务器
 
@@ -37,7 +44,7 @@ mkdir -p ~/.pi/agent ~/.config/ai-commit-review
 chmod 0700 ~/.pi/agent ~/.config/ai-commit-review
 ```
 
-用 `vi ~/.pi/agent/models.json` 填入模型网关、API Key 和模型 ID。网关使用 `/v1/responses` 时，填 `openai-responses`。使用 `/v1/chat/completions` 时，填 `openai-completions`。
+用 `vi ~/.pi/agent/models.json` 填入模型网关、API Key 和模型 ID。网关使用 `/v1/responses` 时，填 `openai-responses`。使用 `/v1/chat/completions` 时，填 `openai-completions`。所用网关和模型需支持对应接口的 `json_schema` 结构化输出。
 
 ```json
 {
@@ -115,6 +122,6 @@ cd /opt/ai-commit-review-runner
 
 ## 第六步：验证自动审查
 
-1. 等待下一次包含源码改动的正常推送进入 `master`，在 GitHub **Actions → AI commit review** 打开自动启动的作业。
+1. 等待下一次包含文件改动的正常推送进入 `master`，在 GitHub **Actions → AI commit review** 打开自动启动的作业。
 2. 在 **Review commits and send Feishu report** 检查提交审查状态。正常投递显示 `飞书已接收报告（code=0）`，在飞书群核对分支、提交人、出现的问题、建议如何修复和紧急程度。
 3. 迁移验收通过后，可在 GitHub **Runners** 页面移除旧 Runner。需要回退时，先停新 Runner，再启动旧 Runner。

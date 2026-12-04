@@ -13,6 +13,7 @@ import com.zzx.zzxaicode.constants.AppConstant;
 import com.zzx.zzxaicode.core.AiCodeGeneratorFacade;
 import com.zzx.zzxaicode.core.builder.VueProjectBuilder;
 import com.zzx.zzxaicode.core.handler.StreamHandlerExecutor;
+import com.zzx.zzxaicode.core.task.AppGenerationTaskManager;
 import com.zzx.zzxaicode.exception.BusinessException;
 import com.zzx.zzxaicode.exception.ErrorCode;
 import com.zzx.zzxaicode.exception.ThrowUtils;
@@ -24,9 +25,12 @@ import com.zzx.zzxaicode.model.po.App;
 import com.zzx.zzxaicode.mapper.AppMapper;
 import com.zzx.zzxaicode.model.po.User;
 import com.zzx.zzxaicode.model.vo.AppVO;
+import com.zzx.zzxaicode.model.vo.GenerationTaskStatusVO;
 import com.zzx.zzxaicode.model.vo.UserVO;
 import com.zzx.zzxaicode.monitor.MonitorContext;
 import com.zzx.zzxaicode.monitor.MonitorContextHolder;
+import com.zzx.zzxaicode.quality.QualityTaskStore;
+import com.zzx.zzxaicode.quality.model.QualityTaskSnapshot;
 import com.zzx.zzxaicode.service.AppService;
 import com.zzx.zzxaicode.service.ChatHistoryService;
 import com.zzx.zzxaicode.service.ScreenshotService;
@@ -34,12 +38,15 @@ import com.zzx.zzxaicode.service.UserService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import com.zzx.zzxaicode.quality.workspace.*;
 import java.io.Serializable;
 import java.time.LocalDateTime;
@@ -91,6 +98,8 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
 
     @Resource private QualityWorkspaceService qualityWorkspaces;
     @Resource private QualityAppLock qualityAppLock;
+    @Resource private AppGenerationTaskManager appGenerationTaskManager;
+    @Resource private QualityTaskStore qualityTaskStore;
 
     /**
      * 获取 AI 生成代码
@@ -102,22 +111,127 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
      */
     @Override
     public Flux<String> chatToGenCode(Long appId, String message, User loginUser) {
-        // 1. 参数校验
-        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用 ID 不能为空");
         ThrowUtils.throwIf(message == null || message.isEmpty(), ErrorCode.PARAMS_ERROR, "消息不能为空");
-        // 2. 查询应用信息
+        App app = validateGenAccess(appId, loginUser);
+        CodeGenTypeEnum genType = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
+        ThrowUtils.throwIf(genType == null, ErrorCode.PARAMS_ERROR, "代码生成类型不能为空");
+        // Vue 的输入由质量任务在获得应用资格后保存，避免竞争失败的请求污染历史。
+        if (genType != CodeGenTypeEnum.VUE_PROJECT) {
+            chatHistoryService.addChatMessage(appId, message, ChatHistoryMessageTypeEnum.USER.getValue(), loginUser.getId());
+        }
+        return assembleGenerationStream(appId, message, loginUser, genType);
+    }
+
+    /**
+     * 启动后台异步代码生成任务，生成生命周期与 SSE 客户端连接解耦。
+     *
+     * @param appId     应用 ID
+     * @param message   用户需求
+     * @param loginUser 登录用户
+     * @return 任务初始状态
+     */
+    @Override
+    public GenerationTaskStatusVO startGenerationTask(Long appId, String message, User loginUser) {
+        ThrowUtils.throwIf(StrUtil.isBlank(message), ErrorCode.PARAMS_ERROR, "消息不能为空");
+        App app = validateGenAccess(appId, loginUser);
+        CodeGenTypeEnum genType = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
+        ThrowUtils.throwIf(genType == null, ErrorCode.PARAMS_ERROR, "代码生成类型不能为空");
+
+        GenerationTaskStatusVO status = appGenerationTaskManager.startTask(
+                appId,
+                loginUser.getId(),
+                genType.getValue(),
+                message,
+                () -> assembleGenerationStream(appId, message, loginUser, genType),
+                () -> {
+                    if (genType != CodeGenTypeEnum.VUE_PROJECT) {
+                        chatHistoryService.addChatMessage(appId, message, ChatHistoryMessageTypeEnum.USER.getValue(), loginUser.getId());
+                    }
+                }
+        );
+        status.setHasPreview(hasPreview(appId, genType));
+        return status;
+    }
+
+    /**
+     * 查询应用当前或最近生成任务状态。
+     *
+     * @param appId     应用 ID
+     * @param loginUser 登录用户
+     * @return 任务状态视图
+     */
+    @Override
+    public GenerationTaskStatusVO getGenerationStatus(Long appId, User loginUser) {
+        App app = validateGenAccess(appId, loginUser);
+        CodeGenTypeEnum genType = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
+        boolean previewReady = hasPreview(appId, genType);
+        GenerationTaskStatusVO latest = appGenerationTaskManager.getLatestTask(appId);
+        QualityTaskSnapshot qualityTask = genType == CodeGenTypeEnum.VUE_PROJECT && qualityTaskStore != null
+                ? qualityTaskStore.latest(appId)
+                : null;
+        if (latest != null) {
+            latest.setHasPreview(previewReady);
+            if (latest.getQualityTask() == null && qualityTask != null) {
+                latest.setQualityTask(qualityTask);
+            }
+            return latest;
+        }
+        String fallbackStatus = qualityTask != null ? qualityTask.status().name() : "IDLE";
+        return GenerationTaskStatusVO.builder()
+                .taskId(qualityTask != null ? qualityTask.taskId() : null)
+                .appId(appId)
+                .status(fallbackStatus)
+                .codeGenType(app.getCodeGenType())
+                .errorMessage(qualityTask != null && !"SUCCEEDED".equals(fallbackStatus) ? qualityTask.message() : null)
+                .hasPreview(previewReady)
+                .startedAt(qualityTask != null ? qualityTask.startedAt() : null)
+                .finishedAt(qualityTask != null ? qualityTask.finishedAt() : null)
+                .qualityTask(qualityTask)
+                .build();
+    }
+
+    /**
+     * 订阅指定任务的 SSE 流（支持重放和基于 seq 的断点续传）。
+     *
+     * @param appId     应用 ID
+     * @param taskId    任务 ID
+     * @param afterSeq  客户端已收到的最大序号
+     * @param loginUser 登录用户
+     * @return SSE 事件流
+     */
+    @Override
+    public Flux<ServerSentEvent<String>> streamGenerationTask(Long appId, String taskId, long afterSeq, User loginUser) {
+        validateGenAccess(appId, loginUser);
+        ThrowUtils.throwIf(StrUtil.isBlank(taskId), ErrorCode.PARAMS_ERROR, "任务 ID 不能为空");
+        return appGenerationTaskManager.subscribe(appId, taskId, Math.max(0L, afterSeq));
+    }
+
+    /**
+     * 显式取消正在运行的后台生成任务。
+     *
+     * @param appId     应用 ID
+     * @param taskId    可选任务 ID
+     * @param loginUser 登录用户
+     * @return 取消后的任务状态
+     */
+    @Override
+    public GenerationTaskStatusVO cancelGenerationTask(Long appId, String taskId, User loginUser) {
+        App app = validateGenAccess(appId, loginUser);
+        GenerationTaskStatusVO cancelled = appGenerationTaskManager.cancelTask(appId, taskId);
+        cancelled.setHasPreview(hasPreview(appId, CodeGenTypeEnum.getEnumByValue(app.getCodeGenType())));
+        return cancelled;
+    }
+
+    private App validateGenAccess(Long appId, User loginUser) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用 ID 不能为空");
+        ThrowUtils.throwIf(loginUser == null, ErrorCode.NOT_LOGIN_ERROR, "用户未登录");
         App app = this.getById(appId);
         ThrowUtils.throwIf(app == null, ErrorCode.NOT_FOUND_ERROR, "应用不存在");
-        // 3. 验证用户是否有权限访问该应用，仅本人可以生成代码
         ThrowUtils.throwIf(!loginUser.getId().equals(app.getUserId()), ErrorCode.NO_AUTH_ERROR, "无权限访问该应用");
-        // 4. 获取应用的代码生成类型
-        String codeGenType = app.getCodeGenType();
-        CodeGenTypeEnum genType = CodeGenTypeEnum.getEnumByValue(codeGenType);
-        ThrowUtils.throwIf(genType == null, ErrorCode.PARAMS_ERROR, "代码生成类型不能为空");
-        // 5. 把用户信息添加到对话历史
-        // Vue 的输入由质量任务在获得应用资格后保存，避免竞争失败的请求污染历史。
-        if(genType!=CodeGenTypeEnum.VUE_PROJECT) chatHistoryService.addChatMessage(appId, message, ChatHistoryMessageTypeEnum.USER.getValue(), loginUser.getId());
-        // 6. 设置监控上下文（用户 ID，和应用 ID）
+        return app;
+    }
+
+    private Flux<String> assembleGenerationStream(Long appId, String message, User loginUser, CodeGenTypeEnum genType) {
         MonitorContextHolder.setContext(
                 MonitorContext.builder()
                         .userId(String.valueOf(loginUser.getId()))
@@ -125,13 +239,30 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                         .build()
         );
         try {
-            // 7. 组装时将标签复制到模型请求选项，不依赖后续订阅线程的 ThreadLocal。
-            Flux<String> codeStream = aiCodeGeneratorFacade.generateAndSaveCodeStream(message, genType, appId,loginUser.getId());
-            // 8. 收集 AI 响应内容并在完成后添加到对话历史。
+            Flux<String> codeStream = aiCodeGeneratorFacade.generateAndSaveCodeStream(message, genType, appId, loginUser.getId());
             return streamHandlerExecutor.doExecute(codeStream, chatHistoryService, appId, loginUser, genType);
         } finally {
             // ThreadLocal 必须由设置它的调用线程清理；流结束回调可能在其他线程运行。
             MonitorContextHolder.clearContext();
+        }
+    }
+
+    private boolean hasPreview(long appId, CodeGenTypeEnum genType) {
+        if (genType == null) {
+            return false;
+        }
+        try {
+            if (genType == CodeGenTypeEnum.VUE_PROJECT) {
+                if (qualityWorkspaces == null) {
+                    return false;
+                }
+                Path published = qualityWorkspaces.publishedSource(appId);
+                return Files.isRegularFile(published.resolve("dist/index.html"));
+            }
+            Path indexFile = Path.of(AppConstant.CODE_OUTPUT_ROOT_DIR, genType.getValue() + "_" + appId, "index.html");
+            return Files.isRegularFile(indexFile);
+        } catch (IOException error) {
+            return false;
         }
     }
 

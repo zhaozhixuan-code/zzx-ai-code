@@ -18,6 +18,7 @@ import com.zzx.zzxaicode.exception.ThrowUtils;
 import com.zzx.zzxaicode.model.dto.app.*;
 import com.zzx.zzxaicode.model.po.User;
 import com.zzx.zzxaicode.model.vo.AppVO;
+import com.zzx.zzxaicode.model.vo.GenerationTaskStatusVO;
 import com.zzx.zzxaicode.ratelimter.annotation.RateLimit;
 import com.zzx.zzxaicode.ratelimter.enums.RateLimitType;
 import com.zzx.zzxaicode.service.ProjectDownloadService;
@@ -169,6 +170,91 @@ public class AppController {
                     return Flux.just(ServerSentEvent.<String>builder().event("business-error")
                             .data(JSONUtil.toJsonStr(Map.of("code",code,"message",reason))).build());
                 });
+    }
+
+    /**
+     * 发起后台异步代码生成任务（与 SSE 连接生命周期解耦）。
+     *
+     * @param genRequest 生成请求
+     * @param request    HTTP 请求
+     * @return 任务初始状态
+     */
+    @PostMapping("/chat/gen/start")
+    @RateLimit(limitType = RateLimitType.USER, rate = 5, rateInterval = 60, message = "AI 对话请求过于频繁，请稍后再试")
+    public BaseResponse<GenerationTaskStatusVO> startChatGen(@RequestBody AppChatGenRequest genRequest,
+                                                           HttpServletRequest request) {
+        ThrowUtils.throwIf(genRequest == null || genRequest.getAppId() == null || genRequest.getAppId() <= 0,
+                ErrorCode.PARAMS_ERROR, "应用 ID 无效");
+        ThrowUtils.throwIf(StrUtil.isBlank(genRequest.getMessage()), ErrorCode.PARAMS_ERROR, "消息不能为空");
+        User loginUser = userService.getLoginUser(request);
+        return ResultUtils.success(appService.startGenerationTask(genRequest.getAppId(), genRequest.getMessage(), loginUser));
+    }
+
+    /**
+     * 查询应用当前或最近一次代码生成任务状态。
+     *
+     * @param appId   应用 ID
+     * @param request HTTP 请求
+     * @return 任务状态与预览可用标识
+     */
+    @GetMapping("/chat/gen/status")
+    public BaseResponse<GenerationTaskStatusVO> getChatGenStatus(@RequestParam Long appId,
+                                                               HttpServletRequest request) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用 ID 无效");
+        User loginUser = userService.getLoginUser(request);
+        return ResultUtils.success(appService.getGenerationStatus(appId, loginUser));
+    }
+
+    /**
+     * 订阅或重连代码生成 SSE 事件流（不计入生成发起限流，支持重放和断点续传）。
+     *
+     * @param appId       应用 ID
+     * @param taskId      任务 ID
+     * @param fromSeq     已收到的最大事件序号（0 表示全量重放）
+     * @param lastEventId 浏览器 EventSource 重连自动携带的 Last-Event-ID 请求头
+     * @param request     HTTP 请求
+     * @return SSE 事件流
+     */
+    @GetMapping(value = "/chat/gen/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public Flux<ServerSentEvent<String>> streamChatGen(@RequestParam Long appId,
+                                                       @RequestParam String taskId,
+                                                       @RequestParam(defaultValue = "0") long fromSeq,
+                                                       @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
+                                                       HttpServletRequest request) {
+        ThrowUtils.throwIf(appId == null || appId <= 0 || StrUtil.isBlank(taskId), ErrorCode.PARAMS_ERROR);
+        long afterSeq = resolveAfterSeq(fromSeq, lastEventId);
+        User loginUser = userService.getLoginUser(request);
+        return appService.streamGenerationTask(appId, taskId, afterSeq, loginUser);
+    }
+
+    /**
+     * 显式取消正在运行的后台生成任务。
+     *
+     * @param cancelRequest 取消请求
+     * @param request       HTTP 请求
+     * @return 取消后的任务状态
+     */
+    @PostMapping("/chat/gen/cancel")
+    public BaseResponse<GenerationTaskStatusVO> cancelChatGen(@RequestBody AppChatGenCancelRequest cancelRequest,
+                                                            HttpServletRequest request) {
+        ThrowUtils.throwIf(cancelRequest == null || cancelRequest.getAppId() == null || cancelRequest.getAppId() <= 0,
+                ErrorCode.PARAMS_ERROR, "应用 ID 无效");
+        User loginUser = userService.getLoginUser(request);
+        return ResultUtils.success(appService.cancelGenerationTask(cancelRequest.getAppId(), cancelRequest.getTaskId(), loginUser));
+    }
+
+    private long resolveAfterSeq(long fromSeq, String lastEventId) {
+        if (fromSeq > 0) {
+            return fromSeq;
+        }
+        if (StrUtil.isBlank(lastEventId)) {
+            return 0L;
+        }
+        try {
+            return Math.max(0L, Long.parseLong(lastEventId.trim()));
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
     }
 
 

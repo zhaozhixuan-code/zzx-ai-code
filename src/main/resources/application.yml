@@ -3,6 +3,10 @@ spring:
     name: zzx-ai-code-backend
   profiles:
     active: local
+  mvc:
+    async:
+      # 覆盖长耗时 SSE 订阅流（大于质量任务整体期限 30m），避免容器默认超时提前断流。
+      request-timeout: ${MVC_ASYNC_TIMEOUT:35m}
   ai:
     # 使用下方显式命名的角色模型，避免与保留的 LangChain4j openAiChatModel Bean 同名。
     model:

@@ -242,7 +242,7 @@ public class QualityWorkflowService {
                     if(status==QualityTaskStatus.RUNNING) {
                         status=clientCancelled?QualityTaskStatus.CANCELLED:QualityTaskStatus.FAILED;
                         stage=clientCancelled?QualityTaskStage.CANCELLED:QualityTaskStage.FAILED;
-                        finished=Instant.now(); message=clientCancelled?"客户端已取消":"任务未完成"; store.save(snapshot());
+                        finished=Instant.now(); message=clientCancelled?"已停止生成":"任务未完成"; store.save(snapshot());
                     }
                 } finally { if(safeToRelease.get()) lease.close(); }
             }
